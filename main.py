@@ -29,7 +29,21 @@ async def say_hello(ctx: inngest.Context) -> str:
 reports: dict[str, dict] = {}
 
 
-@inngest_client.create_function(fn_id="make-report", trigger=inngest.TriggerEvent(event="report/requested"))
+async def mark_failed(ctx: inngest.Context) -> None:
+    """Runs once, after the last retry has failed: someone must find out, so the report says so."""
+    original = ctx.event.data["event"]["data"]
+    error = ctx.event.data.get("error", {}).get("message", "unknown error")
+    if original["id"] in reports:
+        reports[original["id"]] |= {"status": "failed", "error": error}
+    logger.error("Report %s failed after all retries: %s", original["id"], error)
+
+
+@inngest_client.create_function(
+    fn_id="make-report",
+    trigger=inngest.TriggerEvent(event="report/requested"),
+    retries=2,  # 1 attempt + 2 retries = 3 attempts, then on_failure
+    on_failure=mark_failed,
+)
 async def make_report(ctx: inngest.Context) -> dict:
     report_id, topic = ctx.event.data["id"], ctx.event.data["topic"]
 
@@ -38,6 +52,8 @@ async def make_report(ctx: inngest.Context) -> dict:
 
     # Step 2: build the result and save it where GET /reports/{id} can see it.
     async def build_report() -> dict:
+        if topic == "fail":
+            raise RuntimeError("The report oven is broken!")  # a pretend outage, to watch the retries
         result = {
             "title": f"Report on {topic}",
             "summary": f"A short report about {topic}, built in the background.",
@@ -53,7 +69,7 @@ app = FastAPI(title="Report API")
 
 
 class ReportRequest(BaseModel):
-    topic: str
+    topic: str | None = None
 
 
 @app.get("/health")
@@ -62,11 +78,14 @@ def health():
 
 
 @app.post("/reports", status_code=202)
-async def request_report(body: ReportRequest):
+async def request_report(body: ReportRequest | None = None):
     """The fast door: save the order, hand it to the worker, answer at once. No slow work happens here."""
+    topic = (body.topic or "").strip() if body else ""
+    if not topic:  # bad input is rejected at the door: no report, no event, no retries
+        raise HTTPException(status_code=400, detail='"topic" is required, e.g. {"topic": "cats"}')
     report_id = uuid.uuid4().hex[:8]
-    reports[report_id] = {"id": report_id, "topic": body.topic, "status": "pending"}
-    await inngest_client.send(inngest.Event(name="report/requested", data={"id": report_id, "topic": body.topic}))
+    reports[report_id] = {"id": report_id, "topic": topic, "status": "pending"}
+    await inngest_client.send(inngest.Event(name="report/requested", data={"id": report_id, "topic": topic}))
     return {"id": report_id, "status": "pending"}
 
 

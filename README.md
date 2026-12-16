@@ -53,3 +53,26 @@ $ curl http://localhost:8000/reports/nope1234
 The POST answered in **10 ms** even though the work takes 8 seconds. Between "accepted" and "done" the report is *eventually consistent*: the answer exists soon, not now.
 
 ![make-report run: Completed, do-the-slow-work 8.000 s then build-report 4 ms](docs/2-make-report.png)
+
+## Stage 3: jobs fail, so watch the retry
+
+`make-report` has `retries=2`: one attempt plus two retries. A report with the topic `fail` raises "The report oven is broken!" inside `build-report`, so every attempt fails. Inngest waits a little longer before each retry (backoff), and after the third failure the run ends **Failed**. Then the `on_failure` handler runs once and marks the report `failed`, so the client isn't left polling `pending` forever:
+
+```text
+$ curl -X POST http://localhost:8000/reports -H "Content-Type: application/json" -d '{"topic":"fail"}'
+{"id":"08c31bc1","status":"pending"}                     # 202
+
+$ curl http://localhost:8000/reports/08c31bc1            # about 80 seconds later
+{"id":"08c31bc1","topic":"fail","status":"failed","error":"The report oven is broken!"}
+```
+
+![make-report run: Failed, build-report with "2 retries" and Attempt 0, 1 and 2 spread out over 80 seconds](docs/3-retries.png)
+
+Bad input never gets that far. No body, `{}` or a blank topic returns `400` and sends no event, so no job is created:
+
+```text
+$ curl -X POST http://localhost:8000/reports -H "Content-Type: application/json" -d '{}'
+{"detail":"\"topic\" is required, e.g. {\"topic\": \"cats\"}"}   # 400
+```
+
+**Retry or reject?** A missing topic will be just as missing on the third try, so it is rejected at the door with a 400; a retry only helps when the input is fine but the moment is bad, like a network drop or a service that is briefly down.
