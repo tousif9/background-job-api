@@ -52,6 +52,11 @@ async def make_report(ctx: inngest.Context) -> dict:
 
     # Step 2: build the result and save it where GET /reports/{id} can see it.
     async def build_report() -> dict:
+        # The event carries everything needed, so a restarted API (empty dict) can still finish the job.
+        report = reports.setdefault(report_id, {"id": report_id, "topic": topic, "status": "pending"})
+        if report["status"] == "done":  # idempotency: the same event delivered twice builds the report once
+            logger.info("Report %s is already done, not building it again", report_id)
+            return report["result"]
         if topic == "fail":
             raise RuntimeError("The report oven is broken!")  # a pretend outage, to watch the retries
         result = {
@@ -59,7 +64,7 @@ async def make_report(ctx: inngest.Context) -> dict:
             "summary": f"A short report about {topic}, built in the background.",
             "finished_at": datetime.now().isoformat(timespec="seconds"),
         }
-        reports[report_id] |= {"status": "done", "result": result}
+        report |= {"status": "done", "result": result}
         return result
 
     return await ctx.step.run("build-report", build_report)
@@ -100,8 +105,20 @@ async def request_report(body: ReportRequest | None = None):
         raise HTTPException(status_code=400, detail='"topic" is required, e.g. {"topic": "cats"}')
     report_id = uuid.uuid4().hex[:8]
     reports[report_id] = {"id": report_id, "topic": topic, "status": "pending"}
-    await inngest_client.send(inngest.Event(name="report/requested", data={"id": report_id, "topic": topic}))
+    try:
+        await inngest_client.send(inngest.Event(name="report/requested", data={"id": report_id, "topic": topic}))
+    except Exception:
+        # No worker got the order, so don't leave a report that will stay "pending" forever.
+        del reports[report_id]
+        logger.exception("Could not send report/requested")
+        raise HTTPException(status_code=503, detail="The job queue is unavailable. Is the Inngest Dev Server running?")
     return {"id": report_id, "status": "pending"}
+
+
+@app.get("/reports")
+def list_reports():
+    """The control panel: every report and its status, newest last."""
+    return list(reports.values())
 
 
 @app.get("/reports/{report_id}")

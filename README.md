@@ -46,7 +46,8 @@ On Windows PowerShell, use `curl.exe` and escape the quotes: `-d '{\"topic\":\"c
 | Method | Path | What it does |
 | --- | --- | --- |
 | `GET` | `/health` | `200 {"status":"ok"}` |
-| `POST` | `/reports` | Body `{"topic": "cats"}`. Saves the report as `pending`, sends `report/requested`, returns `202 {"id", "status": "pending"}` at once. Missing or blank topic → `400`, and no event is sent. |
+| `POST` | `/reports` | Body `{"topic": "cats"}`. Saves the report as `pending`, sends `report/requested`, returns `202 {"id", "status": "pending"}` at once. Missing or blank topic → `400`, and no event is sent. If the event can't be sent (Dev Server not running) → `503`, and no stuck `pending` report is left behind. |
+| `GET` | `/reports` | Every report and its status, oldest first: the job system's control panel. |
 | `GET` | `/reports/{id}` | The report: `pending`, then `done` + `result`, or `failed` + `error`. Unknown id → `404`. |
 | | `/api/inngest` | Where the Dev Server talks to the app (registers functions, runs steps). Not for clients. |
 
@@ -130,3 +131,43 @@ INFO:     Reports: 0 pending, 2 done, 1 failed
 **Sundays at 22:00:** `0 22 * * 0` runs it every Sunday at 22:00 (day-of-week 0 is Sunday).
 
 Cron runs in UTC unless told otherwise. 08:00 UTC is 16:00 in Kuching, so for local time I'd write `TZ=Asia/Kuching 0 8 * * *`, which Inngest supports.
+
+## Extras and stretch goals
+
+### Ask twice, build once (idempotency)
+
+Before building, `build-report` checks the saved status. If the report is already `done`, it returns the saved result instead of building it again. To test it, I made a report and then sent the **same** `report/requested` event (same report id) a second time through the Dev Server. Two `make-report` runs ran, and the second one logged:
+
+```text
+INFO:     Report db3e5878 is already done, not building it again
+```
+
+The report was built once, with one `finished_at`. **Why it matters:** job systems deliver "at least once", so a retry after a timeout or a duplicate event *will* run the same job twice someday, and a job that isn't idempotent would then email the customer twice or charge them twice.
+
+### The restart experiment (durable)
+
+I started a report, stopped the API 3 seconds into the 8-second sleep, waited, and started it again:
+
+```text
+14:08:49 POST -> {"id":"dfd0920d","status":"pending"}
+14:08:52 API stopped (Ctrl-C) during the sleep
+14:08:57 API started again
+14:08:57 GET -> {"detail":"Report dfd0920d not found"} (HTTP 404)
+14:09:07 GET -> {"id":"dfd0920d","topic":"restart","status":"done",...,"finished_at":"2026-12-16T14:08:57"}} (HTTP 200)
+```
+
+The job survived because the sleep lives in the Inngest Dev Server, not in my API: once the API came back, Inngest called `build-report` and the run finished as **Completed** in 8.2 seconds, as if nothing had happened. My in-memory dict did *not* survive, which is why the first poll said 404. `build-report` rebuilds the record from the event's data (`reports.setdefault(...)`), so the finished report reappeared. A database would remove even that short 404.
+
+![make-report run that survived the restart: Completed, 2:08:49 to 2:08:57](docs/5-restart.png)
+
+### Tests
+
+```bash
+pytest -q
+```
+
+Nine endpoint tests: `202` plus exactly one `report/requested` event with the right data, `400` with **no** event for each kind of bad input (no body, `{}`, empty and blank topic), `503` with no stuck report when the queue is down, `404` for an unknown id, and the list endpoint. The Inngest client is swapped for a recorder, so the tests need no Dev Server and run in under a second.
+
+### Not done
+
+The concurrency-limit stretch and the bonus AI rematch. The rematch asks for my own prompt written from memory, so it's mine to do separately if I choose to.
