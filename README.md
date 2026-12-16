@@ -76,3 +76,19 @@ $ curl -X POST http://localhost:8000/reports -H "Content-Type: application/json"
 ```
 
 **Retry or reject?** A missing topic will be just as missing on the third try, so it is rejected at the door with a 400; a retry only helps when the input is fine but the moment is bad, like a network drop or a service that is briefly down.
+
+## Stage 4: the clock knocks
+
+`heartbeat` has a cron trigger instead of an event: `* * * * *`, every minute. Every minute is only for testing; a real one would run daily. No endpoint and no event start it; the clock is the only trigger. Each run counts the reports in a step called `count-reports` and logs one summary line. Two runs a minute apart, from the API's log while 2 reports finished and 1 failed:
+
+```text
+INFO:     Reports: 1 pending, 2 done, 0 failed
+INFO:     Reports: 0 pending, 2 done, 1 failed
+```
+
+![Runs list: heartbeat runs one minute apart, completed and failed make-report runs, and the failure handler](docs/4-all-runs.png)
+
+**Daily at 08:00:** `0 8 * * *` runs it every day at 08:00 (minute 0, hour 8, any day, any month, any weekday).
+**Sundays at 22:00:** `0 22 * * 0` runs it every Sunday at 22:00 (day-of-week 0 is Sunday).
+
+Cron runs in UTC unless told otherwise. 08:00 UTC is 16:00 in Kuching, so for local time I'd write `TZ=Asia/Kuching 0 8 * * *`, which Inngest supports.
