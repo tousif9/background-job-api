@@ -1,8 +1,18 @@
 # Background job API
 
-A small FastAPI service whose slow work runs in a background job with Inngest.
+A small FastAPI service that moves slow work out of the request. `POST /reports` answers in about 10 ms with `202 Accepted`, an Inngest background function spends 8 seconds making the report, and `GET /reports/{id}` tells the client when it's ready. A cron function counts the reports every minute with no request at all.
+
+| How the work starts | Here |
+| --- | --- |
+| A client asks and waits | `GET /health`, `GET /reports/{id}` |
+| A client asks, the work happens later | `POST /reports` → event `report/requested` → `make-report` |
+| Nobody asks, the clock starts it | `heartbeat`, cron `* * * * *` |
+
+![Inngest dashboard: the app's functions and their triggers](docs/functions.png)
 
 ## Run it
+
+Needs Python 3.10+ and Node.js (only for `npx`, to start the Dev Server). No Inngest account or keys: everything runs on your machine.
 
 ```bash
 python -m venv .venv
@@ -21,6 +31,34 @@ npx inngest-cli@latest dev -u http://localhost:8000/api/inngest
 ```
 
 `curl -i http://localhost:8000/health` returns `200` and `{"status":"ok"}`. The dashboard is at http://localhost:8288.
+
+Then make a report and poll it:
+
+```bash
+curl -X POST http://localhost:8000/reports -H "Content-Type: application/json" -d '{"topic":"cats"}'
+curl http://localhost:8000/reports/<id>        # pending, then done about 8 seconds later
+```
+
+On Windows PowerShell, use `curl.exe` and escape the quotes: `-d '{\"topic\":\"cats\"}'`, or open http://localhost:8000/docs and press "Try it out".
+
+## Endpoints
+
+| Method | Path | What it does |
+| --- | --- | --- |
+| `GET` | `/health` | `200 {"status":"ok"}` |
+| `POST` | `/reports` | Body `{"topic": "cats"}`. Saves the report as `pending`, sends `report/requested`, returns `202 {"id", "status": "pending"}` at once. Missing or blank topic → `400`, and no event is sent. |
+| `GET` | `/reports/{id}` | The report: `pending`, then `done` + `result`, or `failed` + `error`. Unknown id → `404`. |
+| | `/api/inngest` | Where the Dev Server talks to the app (registers functions, runs steps). Not for clients. |
+
+## Functions
+
+| Function | Trigger | Steps | What it does |
+| --- | --- | --- | --- |
+| `say-hello` | event `test/hello` | `wait-a-moment` (sleep 5 s) | Returns "Hello from the background!" (Stage 1 warm-up) |
+| `make-report` | event `report/requested` | `do-the-slow-work` (sleep 8 s), `build-report` | Builds the report and marks it `done`. `retries=2`; after the last failure, its `on_failure` handler marks the report `failed`. |
+| `heartbeat` | cron `* * * * *` | `count-reports` | Logs "Reports: X pending, Y done, Z failed" every minute |
+
+Reports live in a Python dict, so they are gone when the API restarts. That's deliberate for this exercise; a real service would use a database.
 
 ## Stage 1: the first background function
 
